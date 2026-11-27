@@ -358,23 +358,39 @@ export default async function handler(request) {
     };
 
     let resp = await fetch(targetUrl, { headers: safeHeaders(downloadHeaders), redirect: 'follow' });
-    // B站 CDN 偶发 403/5xx（Vercel 出口 IP 被部分 upos 节点风控拒绝）：
-    // 重新解析 playurl 换一条新直链再试一次（每次 durl 可能分配不同的 CDN 主机）。
-    if (!resp.ok && (resp.status === 403 || resp.status >= 500) && playUrlCtx) {
+    let upHost = '';
+    try { upHost = new URL(targetUrl).host; } catch (eH0) {}
+    // B站 CDN 偶发 403/5xx/567（不同 upos 节点对机房 IP 的政策不一致，playurl 每次分配的节点也不同）：
+    // 重新解析 playurl 换新直链，最多换 3 次；间隔 ~1s 让调度换节点，不要拿同一条链硬撞。
+    for (let again = 1; again <= 3 && !resp.ok && playUrlCtx; again++) {
+      if (!(resp.status === 403 || resp.status >= 500)) break;
       try { if (resp.body) await resp.body.cancel(); } catch (eC) {}
+      await new Promise((r) => setTimeout(r, 1000));
       const playResp2 = await fetchApi(playUrlCtx, effectiveCookieStr);
       const playData2 = await parseJsonOrNull(playResp2);
       const durl2 = playData2 && playData2.code === 0 && playData2.data && playData2.data.durl && playData2.data.durl[0];
-      if (durl2 && durl2.url && durl2.url !== targetUrl) {
-        targetUrl = durl2.url;
-        durlSize = Number(durl2.size) || durlSize;
-        resp = await fetch(targetUrl, { headers: safeHeaders(downloadHeaders), redirect: 'follow' });
-      }
+      if (!durl2 || !durl2.url) continue;
+      targetUrl = durl2.url;
+      durlSize = Number(durl2.size) || durlSize;
+      try { upHost = new URL(targetUrl).host; } catch (eH1) {}
+      resp = await fetch(targetUrl, { headers: safeHeaders(downloadHeaders), redirect: 'follow' });
     }
     if (!resp.ok) {
+      // 把被拒的 CDN 域名与上游响应体一起返回，便于定位是哪一台节点、什么原因拒绝
+      let upBody = '';
+      try { upBody = String(await resp.text()).slice(0, 160); } catch (eB) {}
       return new Response(
-        JSON.stringify({ code: resp.status, message: `下载失败: ${resp.statusText}` }),
-        { status: resp.status, headers: { ...corsHeaders(), 'Content-Type': 'application/json' } }
+        JSON.stringify({
+          code: resp.status,
+          message: `下载失败: ${resp.status} ${resp.statusText || ''}`.trim(),
+          host: upHost,
+          cookieSource: cookieSource,
+          upstream: upBody,
+        }),
+        {
+          status: resp.status,
+          headers: { ...corsHeaders(), 'Content-Type': 'application/json', 'X-Upstream-Host': upHost },
+        }
       );
     }
 
