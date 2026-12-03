@@ -379,27 +379,40 @@ export default async function handler(request) {
     let resp = null;
     let upHost = '';
     const triedHosts = [];
-    const tryOne = async (u) => {
+    // Edge 函数有硬性时长上限（实测约 25s，超时返回 504 "An error occurred with your deployment"）。
+    // 部分 B站节点会「连接悬挂」而不是立刻 403，所以每次尝试必须有独立超时 + 全局预算，
+    // 否则一个挂住的连接就把整个请求拖死（这也是之前 504 的来源）。
+    const DEADLINE = Date.now() + 18000;
+    const budgetLeft = () => DEADLINE - Date.now();
+    const tryOne = async (u, ms) => {
       upHost = hostOf(u);
       if (!triedHosts.includes(upHost)) triedHosts.push(upHost);
-      const r = await fetch(u, { headers: safeHeaders(downloadHeaders), redirect: 'follow' });
-      if (r.ok) targetUrl = u;
-      else { try { if (r.body) await r.body.cancel(); } catch (eC) {} }
+      const ac = new AbortController();
+      const timer = setTimeout(() => { try { ac.abort(); } catch (eA) {} }, Math.max(800, ms));
+      let r = null;
+      try {
+        r = await fetch(u, { headers: safeHeaders(downloadHeaders), redirect: 'follow', signal: ac.signal });
+      } catch (eT) {
+        r = null; // 超时/连接失败：当作该节点不可用，继续下一个
+      } finally {
+        clearTimeout(timer);
+      }
+      if (r && r.ok) targetUrl = u;
+      else if (r) { try { if (r.body) await r.body.cancel(); } catch (eC) {} }
       return r;
     };
 
     // 第一轮：主链 + backup_url 逐条试——每次换的是不同 CDN 厂商，而不是同一条链硬撞
     for (const u of orderCands(cdnCandidates.length ? cdnCandidates : [targetUrl])) {
-      resp = await tryOne(u);
-      if (resp.ok) break;
-      await new Promise((r) => setTimeout(r, 150));
+      if (budgetLeft() < 1500) break;
+      resp = await tryOne(u, Math.min(6000, budgetLeft()));
+      if (resp && resp.ok) break;
     }
     // 第二轮（关键）：换主机名。
     // B站直链的签名参数（uparams=e,trid,oi,nbs,platform,gen,os,og,mid,deadline,uipk）不含 host，
     // 实测同一份签名在 upos-sz-mirrorali/cos/hw/08c/estgcos 等国内节点上全部 206。
     // 用途：B站按请求方 IP 归属分配节点，Vercel 出口在海外时 playurl 只给海外节点
     // （Akamai / *cosov），这类节点拒绝机房 IP；换到国内 upos 节点即可绕过。
-    // 注意：Edge 函数有时长上限，这里不再插 sleep，靠并发失败快速轮转。
     if ((!resp || !resp.ok) && cdnCandidates.length) {
       const SWAP_HOSTS = [
         'upos-sz-mirrorali.bilivideo.com',
@@ -409,11 +422,12 @@ export default async function handler(request) {
         'upos-sz-estgcos.bilivideo.com',
       ];
       for (const h of SWAP_HOSTS) {
+        if (budgetLeft() < 1500) break;
         if (triedHosts.includes(h)) continue;
         let su = '';
         try { const o = new URL(targetUrl); o.host = h; su = o.toString(); } catch (eS) { continue; }
-        resp = await tryOne(su);
-        if (resp.ok) break;
+        resp = await tryOne(su, Math.min(4000, budgetLeft()));
+        if (resp && resp.ok) break;
       }
     }
     if (!resp || !resp.ok) {
@@ -424,7 +438,9 @@ export default async function handler(request) {
       return new Response(
         JSON.stringify({
           code: finalStatus,
-          message: `下载失败: ${finalStatus} ${(resp && resp.statusText) || ''}`.trim(),
+          message: resp
+            ? `下载失败: ${finalStatus} ${resp.statusText || ''}`.trim()
+            : '下载失败: 所有候选节点均连接超时或不可达',
           host: upHost,
           tried: triedHosts.slice(0, 6),
           cookieSource: cookieSource,
