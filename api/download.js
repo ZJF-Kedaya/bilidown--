@@ -264,6 +264,7 @@ export default async function handler(request) {
   let filename = url.searchParams.get('name') || 'video.mp4';
   let durlSize = 0;
   let playUrlCtx = null; // 视频页解析出的 playurl 地址（CDN 403 时重新解析换新直链用）
+  let cdnCandidates = []; // 主链 + backup_url 备用节点（B站同一次解析会给多个不同 CDN 厂商的地址）
   // 响应模式：
   //   buffer(默认) - ≤64MB 全量缓冲后返回，浏览器可见总大小，代价是首字节延迟=上游整个下载时间
   //   stream       - 纯流式透传，立即开始，但 Vercel 会剥离 Content-Length（浏览器看不到总大小，
@@ -337,14 +338,32 @@ export default async function handler(request) {
       targetUrl = playData.data.durl[0].url;
       // B站 playurl 的 durl 自带文件大小，作为上游 Content-Length 缺失时的兜底
       durlSize = Number(playData.data.durl[0].size) || 0;
+      // 同一次解析还会给出 backup_url（不同 CDN 厂商/地域节点）：主链节点被拒时可直接换，不必重新解析
+      cdnCandidates = [targetUrl].concat(playData.data.durl[0].backup_url || []);
     }
+
+    // 候选直链排序：国内 upos 节点优先，海外节点垫后。
+    // B站按请求方 IP 归属分配节点：Vercel 出口在海外时，主链常被分到
+    // upos-hz-mirrorakam.akamaized.net（Akamai）或 upos-sz-mirrorcosov（海外 COS），
+    // 这两类节点对机房 IP 直接 403/567；国内节点（upos-sz-*）通常放行。
+    const hostOf = (u) => { try { return new URL(u).host; } catch (eH) { return ''; } };
+    const hostRank = (u) => {
+      const h = hostOf(u);
+      if (/akamaized\.net$/i.test(h)) return 9;
+      if (/cosov/i.test(h)) return 8;
+      if (/bilivideo\.com$/i.test(h)) return 1;
+      return 5;
+    };
+    const orderCands = (list) => Array.from(new Set(list.filter(Boolean))).sort((a, b) => hostRank(a) - hostRank(b));
 
     // 直链跳转模式：拿到 CDN 直链（或用户传入的直链）后直接 302，零流量经过本服务。
     // 实测B站CDN直链（upos）直接 200 返回，带原生 Content-Length 与 Accept-Ranges(bytes 206)。
     if (mode === 'redirect') {
+      // 跳最优先的候选节点（国内节点），避免把客户端引到 Akamai/海外 COS 这类会 403 的节点
+      const jump = orderCands(cdnCandidates.length ? cdnCandidates : [targetUrl])[0] || targetUrl;
       return new Response(null, {
         status: 302,
-        headers: { ...corsHeaders(), 'Location': targetUrl },
+        headers: { ...corsHeaders(), 'Location': jump },
       });
     }
 
@@ -357,38 +376,55 @@ export default async function handler(request) {
       'Referer': 'https://www.bilibili.com/',
     };
 
-    let resp = await fetch(targetUrl, { headers: safeHeaders(downloadHeaders), redirect: 'follow' });
+    let resp = null;
     let upHost = '';
-    try { upHost = new URL(targetUrl).host; } catch (eH0) {}
-    // B站 CDN 偶发 403/5xx/567（不同 upos 节点对机房 IP 的政策不一致，playurl 每次分配的节点也不同）：
-    // 重新解析 playurl 换新直链，最多换 3 次；间隔 ~1s 让调度换节点，不要拿同一条链硬撞。
-    for (let again = 1; again <= 3 && !resp.ok && playUrlCtx; again++) {
-      if (!(resp.status === 403 || resp.status >= 500)) break;
-      try { if (resp.body) await resp.body.cancel(); } catch (eC) {}
-      await new Promise((r) => setTimeout(r, 1000));
-      const playResp2 = await fetchApi(playUrlCtx, effectiveCookieStr);
-      const playData2 = await parseJsonOrNull(playResp2);
-      const durl2 = playData2 && playData2.code === 0 && playData2.data && playData2.data.durl && playData2.data.durl[0];
-      if (!durl2 || !durl2.url) continue;
-      targetUrl = durl2.url;
-      durlSize = Number(durl2.size) || durlSize;
-      try { upHost = new URL(targetUrl).host; } catch (eH1) {}
-      resp = await fetch(targetUrl, { headers: safeHeaders(downloadHeaders), redirect: 'follow' });
+    const triedHosts = [];
+    const tryOne = async (u) => {
+      upHost = hostOf(u);
+      if (!triedHosts.includes(upHost)) triedHosts.push(upHost);
+      const r = await fetch(u, { headers: safeHeaders(downloadHeaders), redirect: 'follow' });
+      if (r.ok) targetUrl = u;
+      else { try { if (r.body) await r.body.cancel(); } catch (eC) {} }
+      return r;
+    };
+
+    // 第一轮：主链 + backup_url 逐条试——每次换的是不同 CDN 厂商，而不是同一条链硬撞
+    for (const u of orderCands(cdnCandidates.length ? cdnCandidates : [targetUrl])) {
+      resp = await tryOne(u);
+      if (resp.ok) break;
+      await new Promise((r) => setTimeout(r, 400));
     }
-    if (!resp.ok) {
+    // 第二轮：候选全挂 → 重新解析一次 playurl（可能分到新节点），跳过已试过的域名
+    if ((!resp || !resp.ok) && playUrlCtx) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const playData2 = await parseJsonOrNull(await fetchApi(playUrlCtx, effectiveCookieStr));
+      const d2 = playData2 && playData2.code === 0 && playData2.data && playData2.data.durl && playData2.data.durl[0];
+      if (d2 && d2.url) {
+        durlSize = Number(d2.size) || durlSize;
+        const fresh = orderCands([d2.url].concat(d2.backup_url || [])).filter((u) => !triedHosts.includes(hostOf(u)));
+        for (const u of fresh) {
+          resp = await tryOne(u);
+          if (resp.ok) break;
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+    }
+    if (!resp || !resp.ok) {
       // 把被拒的 CDN 域名与上游响应体一起返回，便于定位是哪一台节点、什么原因拒绝
+      const finalStatus = resp ? resp.status : 599;
       let upBody = '';
       try { upBody = String(await resp.text()).slice(0, 160); } catch (eB) {}
       return new Response(
         JSON.stringify({
-          code: resp.status,
-          message: `下载失败: ${resp.status} ${resp.statusText || ''}`.trim(),
+          code: finalStatus,
+          message: `下载失败: ${finalStatus} ${(resp && resp.statusText) || ''}`.trim(),
           host: upHost,
+          tried: triedHosts.slice(0, 6),
           cookieSource: cookieSource,
           upstream: upBody,
         }),
         {
-          status: resp.status,
+          status: finalStatus,
           headers: { ...corsHeaders(), 'Content-Type': 'application/json', 'X-Upstream-Host': upHost },
         }
       );
