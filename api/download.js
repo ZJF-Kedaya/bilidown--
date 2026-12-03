@@ -392,28 +392,14 @@ export default async function handler(request) {
     for (const u of orderCands(cdnCandidates.length ? cdnCandidates : [targetUrl])) {
       resp = await tryOne(u);
       if (resp.ok) break;
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 150));
     }
-    // 第二轮：候选全挂 → 重新解析一次 playurl（可能分到新节点），跳过已试过的域名
-    if ((!resp || !resp.ok) && playUrlCtx) {
-      await new Promise((r) => setTimeout(r, 1200));
-      const playData2 = await parseJsonOrNull(await fetchApi(playUrlCtx, effectiveCookieStr));
-      const d2 = playData2 && playData2.code === 0 && playData2.data && playData2.data.durl && playData2.data.durl[0];
-      if (d2 && d2.url) {
-        durlSize = Number(d2.size) || durlSize;
-        const fresh = orderCands([d2.url].concat(d2.backup_url || [])).filter((u) => !triedHosts.includes(hostOf(u)));
-        for (const u of fresh) {
-          resp = await tryOne(u);
-          if (resp.ok) break;
-          await new Promise((r) => setTimeout(r, 400));
-        }
-      }
-    }
-    // 第三轮：以上候选全挂 → 换主机名。
+    // 第二轮（关键）：换主机名。
     // B站直链的签名参数（uparams=e,trid,oi,nbs,platform,gen,os,og,mid,deadline,uipk）不含 host，
-    // 所以把同一份 path+query 换到其它 upos 集群节点通常仍能下载。
+    // 实测同一份签名在 upos-sz-mirrorali/cos/hw/08c/estgcos 等国内节点上全部 206。
     // 用途：B站按请求方 IP 归属分配节点，Vercel 出口在海外时 playurl 只给海外节点
-    // （Akamai / *cosov），这类节点拒绝机房 IP，换到国内 upos 节点即可绕过。
+    // （Akamai / *cosov），这类节点拒绝机房 IP；换到国内 upos 节点即可绕过。
+    // 注意：Edge 函数有时长上限，这里不再插 sleep，靠并发失败快速轮转。
     if ((!resp || !resp.ok) && cdnCandidates.length) {
       const SWAP_HOSTS = [
         'upos-sz-mirrorali.bilivideo.com',
@@ -421,7 +407,6 @@ export default async function handler(request) {
         'upos-sz-mirrorhw.bilivideo.com',
         'upos-sz-mirror08c.bilivideo.com',
         'upos-sz-estgcos.bilivideo.com',
-        'upos-sz-mirrorcosb.bilivideo.com',
       ];
       for (const h of SWAP_HOSTS) {
         if (triedHosts.includes(h)) continue;
@@ -429,7 +414,6 @@ export default async function handler(request) {
         try { const o = new URL(targetUrl); o.host = h; su = o.toString(); } catch (eS) { continue; }
         resp = await tryOne(su);
         if (resp.ok) break;
-        await new Promise((r) => setTimeout(r, 300));
       }
     }
     if (!resp || !resp.ok) {
