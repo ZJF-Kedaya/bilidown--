@@ -409,6 +409,29 @@ export default async function handler(request) {
         }
       }
     }
+    // 第三轮：以上候选全挂 → 换主机名。
+    // B站直链的签名参数（uparams=e,trid,oi,nbs,platform,gen,os,og,mid,deadline,uipk）不含 host，
+    // 所以把同一份 path+query 换到其它 upos 集群节点通常仍能下载。
+    // 用途：B站按请求方 IP 归属分配节点，Vercel 出口在海外时 playurl 只给海外节点
+    // （Akamai / *cosov），这类节点拒绝机房 IP，换到国内 upos 节点即可绕过。
+    if ((!resp || !resp.ok) && cdnCandidates.length) {
+      const SWAP_HOSTS = [
+        'upos-sz-mirrorali.bilivideo.com',
+        'upos-sz-mirrorcos.bilivideo.com',
+        'upos-sz-mirrorhw.bilivideo.com',
+        'upos-sz-mirror08c.bilivideo.com',
+        'upos-sz-estgcos.bilivideo.com',
+        'upos-sz-mirrorcosb.bilivideo.com',
+      ];
+      for (const h of SWAP_HOSTS) {
+        if (triedHosts.includes(h)) continue;
+        let su = '';
+        try { const o = new URL(targetUrl); o.host = h; su = o.toString(); } catch (eS) { continue; }
+        resp = await tryOne(su);
+        if (resp.ok) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
     if (!resp || !resp.ok) {
       // 把被拒的 CDN 域名与上游响应体一起返回，便于定位是哪一台节点、什么原因拒绝
       const finalStatus = resp ? resp.status : 599;
